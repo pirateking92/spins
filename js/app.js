@@ -497,7 +497,7 @@ function viewData() {
       h('dt', {}, 'Artists'), h('dd', {}, fmtInt(lib.artists.length)),
       lib.files?.length ? [h('dt', {}, 'Files'), h('dd', {}, `${lib.files.length} (${lib.files.slice(0, 3).join(', ')}${lib.files.length > 3 ? '…' : ''})`)] : null),
     h('div', { style: { marginTop: '14px', display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-      h('button', { class: 'btn danger', type: 'button', onclick: clearData }, lib.source === 'sample' ? 'Remove sample data' : 'Delete imported data'))) : null;
+      h('button', { class: 'btn danger', type: 'button', onclick: (e) => clearData(e.currentTarget) }, lib.source === 'sample' ? 'Remove sample data' : 'Delete imported data'))) : null;
 
   const clientInput = h('input', { type: 'text', value: spotify.getClientId(), placeholder: 'Client ID (32 characters)', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Spotify Client ID' });
   const redirect = spotify.redirectUri();
@@ -564,8 +564,15 @@ async function loadSample() {
   toast('Loaded sample data. Import your own anytime from Data.');
 }
 
-async function clearData() {
-  if (!confirm(state.lib?.source === 'sample' ? 'Remove the sample data?' : 'Delete your imported listening history from this browser?')) return;
+async function clearData(btn) {
+  // Two-tap confirmation (native confirm() dialogs are blocked in some embedded viewers).
+  if (!btn.dataset.armed) {
+    btn.dataset.armed = '1';
+    const label = btn.textContent;
+    btn.textContent = 'Tap again to confirm';
+    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = label; } }, 4000);
+    return;
+  }
   const wasSample = state.lib?.source === 'sample';
   state.lib = null;
   await kvDel('lib');
