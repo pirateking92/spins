@@ -7,19 +7,21 @@ Personal Spotify listening analytics that run entirely in the browser. Spins is 
 - **Compare:** two years side by side, with month-by-month columns, top 10 lists showing rank changes, and the artists you played more or less.
 - **Genres:** top genres and how your genre mix changed over time. The genres come from Spotify's artist tags.
 - **Data:** import your Spotify export (the `.zip` itself or the JSON files inside it), and/or connect Last.fm. Your data stays in IndexedDB in your browser.
-- **Live via Last.fm:** your full scrobble history is imported once, new scrobbles sync each time the app opens, and a *Now playing* card shows the current track.
+- **Live:** Now playing, your latest plays added each time the app opens, and an hourly background collector in a private repo.
 
 ## Get your data
 Go to spotify.com/account/privacy, open **Download your data**, and request **Extended streaming history**. When Spotify emails you, import the zip in the **Data** tab. The older "Account data" `StreamingHistory_music_*.json` files also work, but they only cover the last year.
 
-## Last.fm (live updates and genres)
-1. Make sure Spotify scrobbles to Last.fm: Settings → Apps → Last.fm.
-2. Create a free API account at https://www.last.fm/api/account/create (leave the callback URL blank).
-3. In **Data**, enter your username and the API key.
+## Live updates from Spotify
+- **Spotify connection:** sign in once (see below). Spins then shows **Now playing** and, each time it opens, adds your last 50 plays from Spotify.
+- **Background collector:** Spotify only remembers your last 50 plays, so a private companion repository (`spins-data`) runs a GitHub Action every hour that saves them. Spins reads it with a read-only, fine-grained GitHub token. Setup steps are in the Data tab and in that repository's README.
 
-How the sources combine: the Spotify export is used for the dates it covers, because it has exact play lengths and skips. Last.fm scrobbles fill in before and after those dates. Last.fm doesn't record play length, so each scrobble gets that track's typical length from your export (or 3.5 minutes if the track isn't in it). Stretches of 14+ days with no plays are flagged on the Overview and Data screens. Genres come from each artist's top Last.fm tags, with non-genre tags such as "seen live" or "british" filtered out.
+How the sources combine: your Spotify export is used for the dates it covers, because it has exact play lengths and skips. Live plays fill in everything after it. Gaps of 14+ days are flagged.
 
-## Spotify connection (optional, for genres without Last.fm)
+## Last.fm (optional, needs a Last.fm Pro API key)
+Since December 2026, Last.fm API keys require Pro. If you have one, enter your username and key under Data → Last.fm. Scrobbles then fill in any periods that Spotify data doesn't cover, and genres come from Last.fm tags.
+
+## Spotify connection
 1. Create an app at https://developer.spotify.com/dashboard and choose Web API. The app owner needs Spotify Premium.
 2. Add the site's URL (for example `https://<you>.github.io/spins/`) as a Redirect URI.
 3. Under User Management, add your Spotify account's email address.

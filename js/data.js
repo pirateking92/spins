@@ -36,7 +36,7 @@ export const kvDel = (k) => tx('readwrite', (s) => s.delete(k));
     shows: [name],
     plays: { t: Float64Array (epoch ms, end of play), ms: Uint32Array,
              tr: Int32Array (track idx or -1), sh: Int32Array (show idx or -1),
-             f: Uint8Array (bit0 skipped, bit1 shuffle, bit2 from Last.fm) }
+             f: Uint8Array (bit0 skipped, bit1 shuffle, bit2 from Last.fm, bit3 live from Spotify API) }
   }
 */
 
@@ -92,7 +92,7 @@ class Builder {
 const trackId = (uri) => (uri && uri.startsWith('spotify:track:') ? uri.slice(14) : '');
 
 // Returns {added, skipped} counts.
-function ingest(b, entries) {
+function ingest(b, entries, extraFlag = 0) {
   let added = 0, skipped = 0;
   if (!Array.isArray(entries)) return { added, skipped };
   for (const e of entries) {
@@ -111,6 +111,7 @@ function ingest(b, entries) {
       } else { skipped++; continue; }
       if (e.skipped) f |= 1;
       if (e.shuffle) f |= 2;
+      f |= extraFlag;
     } else if ('endTime' in e) {
       // Basic "Account data" history: endTime is "YYYY-MM-DD HH:mm" in UTC
       t = Date.parse(e.endTime.replace(' ', 'T') + ':00Z');
@@ -244,7 +245,7 @@ export function aggregate(lib, [from, to]) {
       if (full) { T.plays[tr]++; A.plays[track.a]++; Al.plays[track.al]++; plays++; }
       if (sk) { T.skips[tr]++; A.skips[track.a]++; skips++; }
       if (p.f[i] & 2) shuffles++;
-      if (!(p.f[i] & 4)) counted++; // Last.fm scrobbles carry no skip info
+      if (!(p.f[i] & 12)) counted++; // Last.fm / live plays carry no skip info
       if (t < A.first[track.a]) A.first[track.a] = t;
       if (t < T.first[tr]) T.first[tr] = t;
       heat[(d.getDay() + 6) % 7][d.getHours()] += ms;
@@ -382,10 +383,31 @@ const normKey = (s) => s.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f
   .replace(/\s+-\s+.*(remaster|version|edit|mix|live|mono).*$/, '')
   .replace(/[^a-z0-9]+/g, ' ').trim();
 
-export function mergeLastfm(base, store) {
+export const FLAG_LIVE = 8;
+
+/* Combine sources into one library:
+   - base: the Spotify export (authoritative for the dates it covers)
+   - live: entries in export format from the hourly collector / the app's own recently-played sync
+   - lfm:  Last.fm scrobble store
+   Live plays are used outside the export's span; Last.fm only fills what neither covers. */
+export function mergeSources(base, { live = [], lfm = null } = {}) {
   const hasBase = base && base.source === 'export';
   const b = Builder.from(hasBase ? base : null);
   const [spanA, spanZ] = hasBase && base.plays.t.length ? [base.plays.t[0] - base.plays.ms[0], base.plays.t[base.plays.t.length - 1]] : [Infinity, -Infinity];
+
+  let liveFirst = Infinity, liveAdded = 0;
+  if (live.length) {
+    const outside = live.filter((e) => { const t = Date.parse(e.ts); if (t < liveFirst) liveFirst = t; return !(t >= spanA && t <= spanZ); });
+    liveAdded = ingest(b, outside, FLAG_LIVE).added;
+  }
+  const lib = lfm?.t.length ? addLastfm(b, base, hasBase, [spanA, spanZ], lfm, liveFirst) : null;
+  const out = b.build({ source: hasBase ? 'export' : liveAdded ? 'live' : 'lastfm', importedAt: base?.importedAt || Date.now(), files: hasBase ? base.files : [] });
+  out.sources = { export: !!hasBase, live: liveAdded, lastfm: lib?.added || 0, lastfmInSpan: lib?.inSpan || 0, exportSpan: hasBase ? [spanA, spanZ] : null };
+  if (!hasBase && !liveAdded && !lib?.added) out.source = 'empty';
+  return out;
+}
+
+function addLastfm(b, base, hasBase, [spanA, spanZ], store, liveFirst) {
 
   // Lookups from the export: normalized artist / track -> index, typical durations.
   const artistByKey = new Map(), trackByKey = new Map();
@@ -414,7 +436,7 @@ export function mergeLastfm(base, store) {
   const s = store;
   for (let i = 0; i < s.t.length; i++) {
     const start = s.t[i] * 1000;
-    if (start >= spanA && start <= spanZ) { inSpan++; continue; }
+    if ((start >= spanA && start <= spanZ) || start >= liveFirst - 600_000) { inSpan++; continue; }
     const artistName = s.pool[s.a[i]], trackName = s.pool[s.tr[i]], albumName = s.pool[s.al[i]];
     const ak = normKey(artistName);
     let a = artistByKey.get(ak);
@@ -425,12 +447,7 @@ export function mergeLastfm(base, store) {
     const ms = trackMs.get(tr) || artistMs.get(a) || DEFAULT_TRACK_MS;
     if (b.push(start + ms, Math.round(ms), tr, -1, FLAG_LASTFM)) added++;
   }
-  const lib = b.build({
-    source: hasBase ? (added ? 'export+lastfm' : 'export') : 'lastfm',
-    importedAt: base?.importedAt || Date.now(), files: hasBase ? base.files : [],
-  });
-  lib.lastfm = { added, inSpan, exportSpan: hasBase ? [spanA, spanZ] : null };
-  return lib;
+  return { added, inSpan };
 }
 
 // Stretches of at least `minDays` with no plays at all (e.g. a scrobbler that stopped).

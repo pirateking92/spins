@@ -310,3 +310,13 @@ code { background: var(--surface-2); padding: 1px 5px; border-radius: 5px; font-
 .eq i:nth-child(2) { animation-delay: -.4s; } .eq i:nth-child(3) { animation-delay: -.7s; }
 @keyframes eq { 0%, 100% { height: 3px; } 50% { height: 11px; } }
 @media (prefers-reduced-motion: reduce) { .eq i { animation: none; height: 8px; } }
+
+/* ---------- Live setup ---------- */
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+.copy-row { display: flex; gap: 8px; align-items: center; margin-top: 6px; }
+.copy-row code { flex: 1; min-width: 0; padding: 8px 10px; overflow-x: auto; white-space: nowrap; word-break: normal; }
+details.card > summary { cursor: pointer; list-style: none; }
+details.card > summary::-webkit-details-marker { display: none; }
+details.card > summary::before { content: '▸'; display: inline-block; width: 1em; color: var(--text-secondary); transition: transform .15s; }
+details.card[open] > summary::before { transform: rotate(90deg); }
+ol.steps li > .btn-row { margin-bottom: 4px; }

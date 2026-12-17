@@ -1,10 +1,11 @@
 import {
   kvGet, kvSet, kvDel, importFiles, aggregate, topN, monthSeries, discoveries, artistDetail, genreTotals, genreTrend,
-  yearsIn, bounds, rangeToSpan, fmtDuration, fmtInt, fmtDate, fmtMonth, MONTHS, HOUR, MIN_PLAY_MS, mergeLastfm, findGaps,
+  yearsIn, bounds, rangeToSpan, fmtDuration, fmtInt, fmtDate, fmtMonth, MONTHS, HOUR, MIN_PLAY_MS, mergeSources, findGaps,
 } from './data.js';
 import { h, esc, card, barList, columnChart, divergingBars, heatmap, segmented, legend, tipHTML, SERIES } from './charts.js';
 import * as spotify from './spotify.js';
 import * as lastfm from './lastfm.js';
+import * as cloud from './cloud.js';
 
 /* ---------------- State ---------------- */
 const state = {
@@ -12,7 +13,12 @@ const state = {
   lfm: null,            // Last.fm scrobble store
   lib: null,            // what the views show: base merged with Last.fm
   sync: null,           // running Last.fm sync { done, total, scrobbles, abort }
-  now: null,            // Last.fm "now playing" track
+  now: null,            // "now playing" track (Spotify, or Last.fm)
+  recent: [],           // plays pulled from Spotify's recently-played list by this app
+  cloud: null,          // plays read from the private collector repo { files, state, checkedAt }
+  live: null,           // running live sync (Promise)
+  liveAt: 0,            // last live sync time
+  collectorToken: null, // freshly created collector token, shown once
   genres: {},           // artist name -> { id, g: [], img }
   range: 'all',
   top: { type: 'artists', metric: 'ms', n: 25 },
@@ -42,20 +48,28 @@ async function boot() {
   try {
     state.base = (await kvGet('lib')) || null;
     state.lfm = (await kvGet('lastfm')) || null;
+    state.recent = (await kvGet('recent')) || [];
+    state.cloud = (await kvGet('cloud')) || null;
     rebuild();
     state.genres = (await kvGet('genres')) || {};
     const prefs = (await kvGet('prefs')) || {};
     if (prefs.range) state.range = prefs.range;
     Object.assign(state.top, prefs.top || {});
   } catch (e) { console.error(e); toast('Could not open local storage in this browser.'); }
-  if (redirect) {
+  if (redirect?.collectorToken) {
+    state.collectorToken = redirect.collectorToken;
+    if (location.hash !== '#data') history.replaceState(null, '', '#data');
+  } else if (redirect) {
     toast(redirect.ok ? 'Connected to Spotify.' : redirect.error);
     if (redirect.ok && currentView() === 'genres' && state.lib && state.lib.source !== 'sample') setTimeout(() => startGenreLookup(), 300);
   }
   addEventListener('hashchange', render);
   $range.addEventListener('change', () => { state.range = $range.value; savePrefs(); render(); });
   render();
-  if (lastfm.isConfigured()) { syncLastfm({ quiet: true }); refreshNow(); }
+  if (state.collectorToken) showCollectorToken(state.collectorToken);
+  syncLive({ quiet: true });
+  refreshNow();
+  if (lastfm.isConfigured()) syncLastfm({ quiet: true });
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 const savePrefs = () => kvSet('prefs', { range: state.range, top: state.top }).catch(() => {});
@@ -89,9 +103,9 @@ function welcome() {
   return h('div', { class: 'empty' },
     h('img', { src: 'icons/icon.svg', alt: '', width: 72, height: 72, style: { marginBottom: '12px' } }),
     h('h1', {}, 'Your listening, charted'),
-    h('p', {}, 'Spins turns your Spotify export and your Last.fm scrobbles into charts: top artists and tracks, year-by-year comparisons, genre trends and when you listen. Everything stays on this device.'),
+    h('p', {}, 'Spins turns your Spotify history into charts: top artists and tracks, year-by-year comparisons, genre trends and when you listen, kept up to date from Spotify. Everything stays on your device and your own GitHub.'),
     h('div', { class: 'actions' },
-      h('a', { class: 'btn primary', href: '#data' }, 'Import Spotify data or connect Last.fm'),
+      h('a', { class: 'btn primary', href: '#data' }, 'Import my Spotify data'),
       h('button', { class: 'btn', type: 'button', onclick: loadSample }, 'Explore with sample data')));
 }
 
@@ -439,8 +453,8 @@ function viewGenres() {
         h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, `Genres are known for ${known} of your top ${total} artists.${known < total ? ' The lookup takes a minute or two and can be paused.' : ''}`),
         lookupBtn);
     } else if (!spotify.getClientId()) {
-      panel.append(h('h2', {}, 'Connect a genre source'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, 'Your export doesn’t include genres. Connect Last.fm (easiest, no extra setup) or a Spotify developer app to look them up.'),
-        h('a', { class: 'btn primary', href: '#data' }, 'Set up a connection'));
+      panel.append(h('h2', {}, 'Connect Spotify to see genres'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, 'Your export doesn’t include genres, so Spins looks them up from Spotify. Set up the Spotify connection in the Data tab.'),
+        h('a', { class: 'btn primary', href: '#data' }, 'Set up Spotify connection'));
     } else if (!spotify.isLoggedIn()) {
       panel.append(h('h2', {}, 'Sign in to Spotify'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, `Genres are known for ${known} of your top ${total} artists. Sign in to look up the rest.`),
         h('button', { class: 'btn primary', type: 'button', onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in with Spotify'));
@@ -456,7 +470,7 @@ function viewGenres() {
   const agg = aggregate(lib, span);
   const { totals, covered } = genreTotals(lib, agg, state.genres);
   if (!totals.size) {
-    if (!isSample && Object.keys(state.genres).length) stack.append(h('p', { class: 'notice' }, lastfm.isConfigured() ? 'No genre tags found for the artists looked up so far.' : 'Spotify returned no genre tags for the artists looked up so far. Spotify has been phasing out genre data for some apps, so it may not be available for yours. Connecting Last.fm gives you genres from its artist tags instead.'));
+    if (!isSample && Object.keys(state.genres).length) stack.append(h('p', { class: 'notice' }, lastfm.isConfigured() ? 'No genre tags found for the artists looked up so far.' : 'Spotify returned no genre tags for the artists looked up so far. Spotify has been phasing out genre data for some apps, so it may not be available for yours. '));
     return;
   }
   const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
@@ -500,9 +514,57 @@ function viewGenres() {
 }
 
 /* ---------------- Last.fm sync & now playing ---------------- */
+function liveEntries() {
+  const seen = new Set(), out = [];
+  for (const e of [...cloud.allEntries(cloud.isConfigured() ? state.cloud : null), ...state.recent]) {
+    const k = `${e.ts}|${e.spotify_track_uri}`;
+    if (!seen.has(k)) { seen.add(k); out.push(e); }
+  }
+  return out;
+}
 function rebuild() {
-  const useLfm = lastfm.isConfigured() && state.lfm?.t.length;
-  state.lib = useLfm ? mergeLastfm(state.base?.source === 'export' ? state.base : null, state.lfm) : state.base;
+  if (state.base?.source === 'sample') { state.lib = state.base; return; }
+  const live = liveEntries();
+  const lfm = lastfm.isConfigured() && state.lfm?.t.length ? state.lfm : null;
+  if (!live.length && !lfm) { state.lib = state.base; return; }
+  const lib = mergeSources(state.base, { live, lfm });
+  state.lib = lib.source === 'empty' ? state.base : lib;
+}
+
+/* Live data from Spotify: the app's own recently-played catch-up and the hourly collector repo. */
+async function syncLive({ quiet = true } = {}) {
+  if (state.live) return state.live;
+  const canSpotify = spotify.isLoggedIn() && state.base?.source !== 'sample';
+  const canCloud = cloud.isConfigured();
+  if (!canSpotify && !canCloud) return;
+  state.live = (async () => {
+    let added = 0;
+    const errors = [];
+    if (canSpotify) {
+      try {
+        const items = await spotify.recentlyPlayed();
+        const have = new Set(state.recent.map((e) => `${e.ts}|${e.spotify_track_uri}`));
+        for (const e of items) if (!have.has(`${e.ts}|${e.spotify_track_uri}`)) { state.recent.push(e); added++; }
+        state.recent.sort((a, b) => a.ts.localeCompare(b.ts));
+        state.recent = state.recent.slice(-2000);
+        if (added) await kvSet('recent', state.recent).catch(() => {});
+      } catch (e) { errors.push(`Spotify: ${e.message}`); if (e.status === 401) spotify.logout(); }
+    }
+    if (canCloud) {
+      try {
+        state.cloud ??= { files: {}, state: {}, checkedAt: 0 };
+        const r = await cloud.sync(state.cloud);
+        added += r.added;
+        await kvSet('cloud', state.cloud).catch(() => {});
+      } catch (e) { errors.push(`Collector: ${e.message}`); }
+    }
+    state.liveAt = Date.now();
+    if (added) rebuild();
+    if (errors.length && !quiet) toast(errors.join(' '), 8000);
+    else if (!quiet) toast(added ? `Added ${fmtInt(added)} new play${added === 1 ? '' : 's'}.` : 'Already up to date.');
+    if (added || !quiet || currentView() === 'data') render();
+  })().finally(() => { state.live = null; });
+  return state.live;
 }
 function ago(t) {
   const s = (Date.now() - t) / 1000;
@@ -566,17 +628,20 @@ function updateNowCard() {
   slot.hidden = !state.now;
 }
 async function refreshNow() {
-  if (!lastfm.isConfigured() || document.hidden) return;
+  if (document.hidden) return;
+  const useSpotify = spotify.isLoggedIn() && spotify.hasScope('user-read-currently-playing');
+  if (!useSpotify && !lastfm.isConfigured()) return;
   try {
-    const n = await lastfm.nowPlaying();
+    const n = useSpotify ? await spotify.nowPlaying() : await lastfm.nowPlaying();
     if (JSON.stringify(n) !== JSON.stringify(state.now)) { state.now = n; updateNowCard(); }
   } catch { /* offline or rate-limited: ignore */ }
 }
 setInterval(refreshNow, 45_000);
 document.addEventListener('visibilitychange', () => {
-  if (document.hidden || !lastfm.isConfigured()) return;
+  if (document.hidden) return;
   refreshNow();
-  if (Date.now() - (lastfm.getConfig().syncedAt || 0) > 3 * 60_000) syncLastfm({ quiet: true });
+  if (Date.now() - state.liveAt > 2 * 60_000) syncLive({ quiet: true });
+  if (lastfm.isConfigured() && Date.now() - (lastfm.getConfig().syncedAt || 0) > 3 * 60_000) syncLastfm({ quiet: true });
 });
 
 async function connectLastfm(user, key) {
@@ -610,6 +675,130 @@ function armed(btn) {
   return false;
 }
 
+/* ---------------- Live updates: Spotify + collector ---------------- */
+function sourceSummary(lib, hasExport) {
+  const s = lib.sources || {};
+  const parts = [];
+  if (hasExport) parts.push('your Spotify export');
+  if (s.live) parts.push(hasExport ? 'live plays from Spotify since then' : 'live plays from Spotify');
+  if (s.lastfm) parts.push('Last.fm scrobbles for the rest');
+  if (!parts.length) return 'From your Spotify export.';
+  const text = parts.length > 1 ? `${parts.slice(0, -1).join(', ')} and ${parts.at(-1)}` : parts[0];
+  return `Combines ${text}.`;
+}
+
+async function copyText(text, btn) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    const ta = h('textarea', { style: { position: 'fixed', opacity: '0' } }, text);
+    document.body.append(ta); ta.select(); document.execCommand?.('copy'); ta.remove();
+  }
+  if (btn) { const t = btn.textContent; btn.textContent = 'Copied'; setTimeout(() => (btn.textContent = t), 1500); }
+}
+const copyRow = (text, label = 'Copy') => h('div', { class: 'copy-row' }, h('code', {}, text), h('button', { class: 'btn', type: 'button', onclick: (e) => copyText(text, e.currentTarget) }, label));
+const defaultDataRepo = () => (/\.github\.io$/.test(location.hostname) ? `${location.hostname.split('.')[0]}/spins-data` : '');
+const httpsOk = () => location.protocol === 'https:' || /^(127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+
+function liveCard() {
+  const clientInput = h('input', { type: 'text', value: spotify.getClientId(), placeholder: 'Client ID (32 characters)', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Spotify Client ID' });
+  const signedIn = spotify.isLoggedIn();
+  const body = [];
+  if (!httpsOk()) body.push(h('p', { class: 'notice', style: { marginBottom: '10px' } }, 'Spotify sign-in needs this app to be served over https, for example from GitHub Pages.'));
+  if (signedIn) {
+    const needsReauth = !spotify.hasScope('user-read-currently-playing');
+    body.push(
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Status'), h('dd', {}, 'Signed in to Spotify'),
+        h('dt', {}, 'Now playing'), h('dd', {}, needsReauth ? 'Sign in again to turn this on' : 'On'),
+        h('dt', {}, 'Last checked'), h('dd', {}, state.liveAt ? ago(state.liveAt) : 'Not yet')),
+      h('p', { class: 'muted', style: { fontSize: '13px', marginTop: '10px' } }, 'Each time you open Spins it adds your last 50 Spotify plays. The background collector below catches everything in between.'),
+      h('div', { class: 'btn-row' },
+        needsReauth ? h('button', { class: 'btn primary', type: 'button', onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in again') : null,
+        h('button', { class: 'btn', type: 'button', onclick: () => syncLive({ quiet: false }) }, 'Check now'),
+        h('button', { class: 'btn', type: 'button', onclick: () => { spotify.logout(); state.now = null; render(); } }, 'Sign out')));
+  } else {
+    body.push(
+      h('p', { class: 'muted', style: { marginBottom: '10px' } }, 'Shows what you’re playing right now and adds your latest plays each time you open Spins. It’s also needed for the background collector.'),
+      h('ol', { class: 'steps' },
+        h('li', {}, 'Go to ', h('a', { href: 'https://developer.spotify.com/dashboard', target: '_blank', rel: 'noopener' }, 'developer.spotify.com/dashboard'), ' and create an app (any name, any description). Tick “Web API”.'),
+        h('li', {}, 'Add this Redirect URI exactly:', copyRow(spotify.redirectUri())),
+        h('li', {}, 'In the app’s settings under User Management, add the email address of your Spotify account.'),
+        h('li', {}, 'Copy the app’s Client ID, paste it here and save, then sign in.')),
+      h('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } }, clientInput,
+        h('button', { class: 'btn', type: 'button', onclick: () => { spotify.setClientId(clientInput.value); toast('Client ID saved.'); render(); } }, 'Save')),
+      spotify.getClientId() ? h('div', { class: 'btn-row' }, h('button', { class: 'btn primary', type: 'button', disabled: !httpsOk(), onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in with Spotify')) : null);
+  }
+  return h('section', { class: 'card' }, h('h2', { style: { marginBottom: '10px' } }, 'Spotify connection'), ...body);
+}
+
+function collectorCard() {
+  const cfg = cloud.getConfig();
+  const repoUrl = (r) => `https://github.com/${r}`;
+  if (cloud.isConfigured()) {
+    const st = state.cloud?.state || {};
+    const n = cloud.allEntries(state.cloud).length;
+    return h('section', { class: 'card' },
+      h('h2', { style: { marginBottom: '10px' } }, 'Background collector'),
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Repository'), h('dd', {}, h('a', { href: repoUrl(cfg.repo), target: '_blank', rel: 'noopener' }, cfg.repo)),
+        h('dt', {}, 'Plays collected'), h('dd', {}, fmtInt(n)),
+        h('dt', {}, 'Latest play'), h('dd', {}, st.lastPlayAt ? `${fmtDate(Date.parse(st.lastPlayAt))} (${ago(Date.parse(st.lastPlayAt))})` : 'None yet: run the workflow once'),
+        h('dt', {}, 'Last checked'), h('dd', {}, state.cloud?.checkedAt ? ago(state.cloud.checkedAt) : 'Not yet')),
+      h('p', { class: 'muted', style: { fontSize: '13px', marginTop: '10px' } }, 'Runs every hour on GitHub. If the latest play looks old while you’ve been listening, check the repository’s ',
+        h('a', { href: `${repoUrl(cfg.repo)}/actions`, target: '_blank', rel: 'noopener' }, 'Actions tab'), ' (GitHub also emails you when a run fails).'),
+      h('div', { class: 'btn-row' },
+        h('button', { class: 'btn', type: 'button', onclick: () => syncLive({ quiet: false }) }, 'Check now'),
+        h('button', { class: 'btn danger', type: 'button', onclick: async (e) => {
+          if (!armed(e.currentTarget)) return;
+          cloud.clearConfig(); state.cloud = null; await kvDel('cloud').catch(() => {}); rebuild(); render();
+        } }, 'Disconnect')));
+  }
+  const repoIn = h('input', { type: 'text', value: cfg.repo || defaultDataRepo(), placeholder: 'username/spins-data', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'Collector repository' });
+  const tokenIn = h('input', { type: 'text', value: '', placeholder: 'github_pat_…', spellcheck: 'false', autocomplete: 'off', 'aria-label': 'GitHub access token' });
+  const repo = cfg.repo || defaultDataRepo() || 'username/spins-data';
+  const keyBox = h('div');
+  const ready = spotify.getClientId() && httpsOk();
+  return h('section', { class: 'card' },
+    h('h2', { style: { marginBottom: '6px' } }, 'Background collector'),
+    h('p', { class: 'muted', style: { marginBottom: '12px' } }, 'Spotify only remembers your last 50 plays. A small job in your private spins-data repository saves them every hour, so nothing is missed even when Spins is closed.'),
+    h('ol', { class: 'steps' },
+      h('li', {}, h('b', {}, 'Collector token. '), 'Sign in once more to create a separate token just for the collector, then copy it.',
+        h('div', { class: 'btn-row' }, h('button', { class: 'btn', type: 'button', disabled: !ready, onclick: () => spotify.login({ purpose: 'collector' }).catch((err) => toast(err.message)) }, 'Create collector token')),
+        !ready ? h('div', { class: 'muted', style: { fontSize: '13px' } }, 'Set up the Spotify connection above first.') : null),
+      h('li', {}, h('b', {}, 'Encryption key. '), 'The collector stores a refreshed Spotify token encrypted with this.',
+        h('div', { class: 'btn-row' }, h('button', { class: 'btn', type: 'button', onclick: () => {
+          const k = b64(crypto.getRandomValues(new Uint8Array(32)));
+          keyBox.replaceChildren(copyRow(k));
+        } }, 'Generate key')), keyBox),
+      h('li', {}, h('b', {}, 'Secrets. '), 'In ', h('a', { href: `${repoUrl(repo)}/settings/secrets/actions`, target: '_blank', rel: 'noopener' }, 'the repository’s Actions secrets'),
+        ', add three secrets: ', h('code', {}, 'SPOTIFY_CLIENT_ID'), ' (', spotify.getClientId() ? h('code', {}, spotify.getClientId()) : 'your Client ID', '), ',
+        h('code', {}, 'SPOTIFY_REFRESH_TOKEN'), ' (the collector token) and ', h('code', {}, 'STATE_KEY'), ' (the key).'),
+      h('li', {}, h('b', {}, 'First run. '), 'Open ', h('a', { href: `${repoUrl(repo)}/actions`, target: '_blank', rel: 'noopener' }, 'Actions'), ', choose “Collect Spotify plays” and press Run workflow. After that it runs every hour by itself.'),
+      h('li', {}, h('b', {}, 'Read access for Spins. '), 'Create a ', h('a', { href: 'https://github.com/settings/personal-access-tokens/new', target: '_blank', rel: 'noopener' }, 'fine-grained token'),
+        ' with access to only the spins-data repository, and under Repository permissions set Contents to Read-only. Paste it below.')),
+    h('div', { class: 'stack', style: { gap: '8px', marginTop: '12px' } }, repoIn, tokenIn,
+      h('div', {}, h('button', { class: 'btn primary', type: 'button', onclick: async () => {
+        const r = repoIn.value.trim().replace(/^https:\/\/github\.com\//, '').replace(/\/$/, ''), t = tokenIn.value.trim();
+        if (!/^[\w.-]+\/[\w.-]+$/.test(r) || !t) { toast('Enter the repository as owner/name, and the token.'); return; }
+        cloud.setConfig({ repo: r, token: t });
+        state.cloud = { files: {}, state: {}, checkedAt: 0 };
+        await syncLive({ quiet: false });
+      } }, 'Connect'))));
+}
+const b64 = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+
+function showCollectorToken(token) {
+  const close = () => { back.remove(); sheet.remove(); state.collectorToken = null; };
+  const back = h('div', { class: 'sheet-backdrop', onclick: close });
+  const sheet = h('div', { class: 'sheet', role: 'dialog', 'aria-modal': 'true', 'aria-label': 'Collector token' },
+    h('div', { class: 'sheet-head' }, h('h1', {}, 'Your collector token'), h('button', { class: 'btn close', type: 'button', onclick: close }, 'Done')),
+    h('div', { class: 'stack' },
+      h('p', {}, 'Copy this and save it as the ', h('code', {}, 'SPOTIFY_REFRESH_TOKEN'), ' secret in your spins-data repository. Spins doesn’t keep it, so if you lose it, just create another.'),
+      copyRow(token),
+      h('p', { class: 'notice' }, 'Treat it like a password: it lets the collector read what you’ve played on Spotify. You can revoke it any time under Spotify account → Apps.')));
+  document.body.append(back, sheet);
+}
+
 /* ---------------- Data / settings ---------------- */
 function viewData() {
   const lib = state.lib, base = state.base;
@@ -635,14 +824,14 @@ function viewData() {
       h('div', { class: 'card-head' }, h('div', {},
         h('h2', {}, lib.source === 'sample' ? 'Sample data loaded' : 'Your listening history'),
         h('div', { class: 'sub' }, lib.source === 'sample' ? 'Fictional listening history for trying the app out.'
-          : hasExport && lib.lastfm?.added ? 'Your Spotify export, with Last.fm filling in before and after it.'
-          : hasExport ? 'From your Spotify export.' : 'From Last.fm. Import your Spotify export to add exact play lengths and skips.'))),
+          : sourceSummary(lib, hasExport)))),
       h('dl', { class: 'kv' },
         h('dt', {}, 'Covers'), h('dd', {}, `${fmtDate(a)} – ${fmtDate(z)}`),
         h('dt', {}, 'Plays'), h('dd', {}, fmtInt(lib.plays.t.length)),
         h('dt', {}, 'Artists'), h('dd', {}, fmtInt(lib.artists.length)),
         hasExport ? [h('dt', {}, 'Spotify export'), h('dd', {}, `${fmtDate(bounds(base)[0])} – ${fmtDate(bounds(base)[1])} · ${fmtInt(base.plays.t.length)} plays`)] : null,
-        state.lfm?.t.length && lastfm.isConfigured() ? [h('dt', {}, 'Last.fm'), h('dd', {}, `${fmtInt(state.lfm.t.length)} scrobbles${lib.lastfm?.inSpan ? ` (${fmtInt(lib.lastfm.inSpan)} overlap the export, which is used for those dates)` : ''}`)] : null),
+        lib.sources?.live ? [h('dt', {}, 'Live from Spotify'), h('dd', {}, `${fmtInt(lib.sources.live)} plays since your export`)] : null,
+        state.lfm?.t.length && lastfm.isConfigured() ? [h('dt', {}, 'Last.fm'), h('dd', {}, `${fmtInt(lib.sources?.lastfm || 0)} of ${fmtInt(state.lfm.t.length)} scrobbles used (the rest are covered by Spotify data)`)] : null),
       gaps.length ? h('div', { class: 'notice', style: { marginTop: '12px' } },
         h('b', {}, `${gaps.length === 1 ? 'A gap' : 'Gaps'} in your history: `),
         gaps.slice(-3).map(([g0, g1]) => `${fmtDate(g0)} – ${fmtDate(g1)} (${Math.round((g1 - g0) / 86_400_000)} days)`).join('; '),
@@ -682,18 +871,18 @@ function viewData() {
       h('div', { class: 'stack', style: { gap: '8px', marginTop: '12px' } }, userIn, keyIn,
         h('div', {}, h('button', { class: 'btn primary', type: 'button', onclick: () => connectLastfm(userIn.value, keyIn.value) }, 'Connect & import scrobbles')))];
   }
-  const lfmCard = h('section', { class: 'card' }, h('h2', { style: { marginBottom: '10px' } }, 'Last.fm (live updates)'), ...lfmBody);
+  const lfmCard = h('details', { class: 'card', open: lastfm.isConfigured() || !!state.sync },
+    h('summary', {}, h('h2', { style: { display: 'inline' } }, 'Last.fm'), h('span', { class: 'muted', style: { fontSize: '13px', marginLeft: '8px' } }, 'needs a Last.fm Pro API key')),
+    h('div', { style: { marginTop: '12px' } }, ...lfmBody));
 
-  const clientInput = h('input', { type: 'text', value: spotify.getClientId(), placeholder: 'Client ID (32 characters)', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Spotify Client ID' });
-  const redirect = spotify.redirectUri();
-  const insecure = location.protocol !== 'https:' && !/^(127\.0\.0\.1|\[::1\])$/.test(location.hostname);
   const hasExport = base?.source === 'export';
 
   $view.append(
-    h('div', { class: 'view-head' }, h('div', {}, h('h1', {}, 'Data & settings'), h('p', {}, 'Your listening history is stored only in this browser.'))),
+    h('div', { class: 'view-head' }, h('div', {}, h('h1', {}, 'Data & settings'), h('p', {}, 'Your history is stored in this browser, plus your private collector repository if you set one up.'))),
     h('div', { class: 'stack' },
       status,
-      lfmCard,
+      liveCard(),
+      collectorCard(),
       h('section', { class: 'card' },
         h('h2', { style: { marginBottom: '12px' } }, hasExport ? 'Add more Spotify files' : 'Import your Spotify export'),
         drop, input,
@@ -706,21 +895,7 @@ function viewData() {
           h('li', {}, 'Confirm the email Spotify sends you. The download is usually ready within a few days, though Spotify says it can take up to 30.'),
           h('li', {}, 'Download the .zip and drop it above. On iPhone, tap the box and pick the file from the Files app.')),
         !lib ? h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn', type: 'button', onclick: loadSample }, 'Explore with sample data meanwhile')) : null),
-      h('section', { class: 'card' },
-        h('h2', { style: { marginBottom: '10px' } }, 'Spotify connection (optional: genres and artist photos)'),
-        h('p', { class: 'muted', style: { marginBottom: '10px', fontSize: '14px' } }, lastfm.isConfigured() ? 'Not needed while Last.fm is connected; genres come from Last.fm tags.' : 'Only needed for genres if you don’t use Last.fm.'),
-        insecure ? h('p', { class: 'notice', style: { marginBottom: '10px' } }, 'Spotify sign-in needs this app to be served over https (or from 127.0.0.1). It will work once the app is hosted, for example on GitHub Pages.') : null,
-        h('ol', { class: 'steps' },
-          h('li', {}, 'Go to ', h('a', { href: 'https://developer.spotify.com/dashboard', target: '_blank', rel: 'noopener' }, 'developer.spotify.com/dashboard'), ' and create an app (any name). Spotify requires the app owner to have Premium.'),
-          h('li', {}, 'Choose “Web API”, and add this Redirect URI exactly: ', h('code', {}, redirect)),
-          h('li', {}, 'In the app’s settings under User Management, add the email address of your Spotify account.'),
-          h('li', {}, 'Copy the app’s Client ID and paste it here:')),
-        h('div', { style: { display: 'flex', gap: '8px', marginTop: '10px' } }, clientInput,
-          h('button', { class: 'btn primary', type: 'button', onclick: () => { spotify.setClientId(clientInput.value); toast('Client ID saved.'); render(); } }, 'Save')),
-        spotify.getClientId() ? h('div', { style: { marginTop: '12px', display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
-          spotify.isLoggedIn()
-            ? [h('span', { class: 'muted' }, 'Signed in to Spotify.'), h('button', { class: 'btn', type: 'button', onclick: () => { spotify.logout(); render(); } }, 'Sign out')]
-            : h('button', { class: 'btn', type: 'button', onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in with Spotify')) : null),
+      lfmCard,
       Object.keys(state.genres).length && lib && lib.source !== 'sample' ? h('div', { style: { textAlign: 'center' } },
         h('button', { class: 'link-btn', type: 'button', onclick: async () => { state.genres = {}; await kvDel('genres'); toast('Genre cache cleared.'); render(); } }, `Clear cached genres (${Object.keys(state.genres).length} artists)`)) : null,
       h('p', { class: 'muted', style: { fontSize: '13px', textAlign: 'center' } }, 'Spins is not affiliated with Spotify or Last.fm. Your data is read in this browser and never uploaded.')));

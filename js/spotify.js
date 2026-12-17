@@ -5,7 +5,8 @@ const AUTH = 'https://accounts.spotify.com/authorize';
 const TOKEN = 'https://accounts.spotify.com/api/token';
 const API = 'https://api.spotify.com/v1';
 const LS_CLIENT = 'spins.clientId', LS_TOKEN = 'spins.token';
-const SCOPES = 'user-top-read user-read-recently-played';
+const SCOPES = 'user-top-read user-read-recently-played user-read-currently-playing';
+const COLLECTOR_SCOPES = 'user-read-recently-played';
 
 export const redirectUri = () => location.origin + location.pathname;
 export const getClientId = () => localStorage.getItem(LS_CLIENT) || '';
@@ -14,20 +15,24 @@ const getToken = () => { try { return JSON.parse(localStorage.getItem(LS_TOKEN))
 const saveToken = (t) => localStorage.setItem(LS_TOKEN, JSON.stringify(t));
 export const isLoggedIn = () => !!getToken()?.refresh_token || (getToken()?.expires_at > Date.now());
 export const logout = () => localStorage.removeItem(LS_TOKEN);
+export const hasScope = (sc) => (getToken()?.scope || '').split(' ').includes(sc);
 
 const b64url = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 const randomString = (n) => b64url(crypto.getRandomValues(new Uint8Array(n)));
 
-export async function login() {
+// purpose 'collector' creates a separate refresh token for the hourly GitHub collector;
+// it is shown once for copying and never used by this app.
+export async function login({ purpose = 'app' } = {}) {
   const clientId = getClientId();
   if (!clientId) throw new Error('Add your Spotify Client ID first.');
   const verifier = randomString(48);
   const challenge = b64url(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
   const state = randomString(16);
-  sessionStorage.setItem('spins.pkce', JSON.stringify({ verifier, state, hash: location.hash }));
+  sessionStorage.setItem('spins.pkce', JSON.stringify({ verifier, state, hash: location.hash, purpose }));
   const q = new URLSearchParams({
     client_id: clientId, response_type: 'code', redirect_uri: redirectUri(),
-    code_challenge_method: 'S256', code_challenge: challenge, state, scope: SCOPES,
+    code_challenge_method: 'S256', code_challenge: challenge, state, scope: purpose === 'collector' ? COLLECTOR_SCOPES : SCOPES,
+    ...(purpose === 'collector' ? { show_dialog: 'true' } : {}),
   });
   location.assign(`${AUTH}?${q}`);
 }
@@ -39,7 +44,7 @@ async function tokenRequest(body) {
   return j;
 }
 function store(j, prev) {
-  const t = { access_token: j.access_token, refresh_token: j.refresh_token || prev?.refresh_token, expires_at: Date.now() + (j.expires_in - 60) * 1000 };
+  const t = { access_token: j.access_token, refresh_token: j.refresh_token || prev?.refresh_token, expires_at: Date.now() + (j.expires_in - 60) * 1000, scope: j.scope ?? prev?.scope ?? '' };
   saveToken(t);
   return t;
 }
@@ -56,6 +61,7 @@ export async function handleRedirect() {
   if (!saved || saved.state !== q.get('state')) return { ok: false, error: 'Sign-in state did not match. Please try again.', hash };
   try {
     const j = await tokenRequest({ client_id: getClientId(), grant_type: 'authorization_code', code: q.get('code'), redirect_uri: redirectUri(), code_verifier: saved.verifier });
+    if (saved.purpose === 'collector') return { ok: true, hash, collectorToken: j.refresh_token };
     store(j);
     return { ok: true, hash };
   } catch (e) { return { ok: false, error: e.message, hash }; }
@@ -80,7 +86,7 @@ export async function api(path, { signal } = {}) {
     const r = await fetch(API + path, { headers: { Authorization: `Bearer ${await accessToken()}` }, signal });
     if (r.status === 429) { await sleep((+r.headers.get('Retry-After') || 2) * 1000 + 250); continue; }
     if (r.status === 401 && attempt === 0) { const t = getToken(); if (t) { t.expires_at = 0; saveToken(t); } continue; }
-    if (r.status === 404) return null;
+    if (r.status === 404 || r.status === 204) return null;
     if (!r.ok) {
       const j = await r.json().catch(() => ({}));
       throw new ApiError(j.error?.message || `Spotify API error ${r.status}`, r.status);
@@ -127,4 +133,39 @@ export async function resolveGenres(todo, cache, { onProgress, onSave, signal } 
   }
   await onSave?.();
   return done;
+}
+
+/* ---------------- Live listening ---------------- */
+// Recently played (Spotify keeps the last 50), converted to the export's entry format.
+export async function recentlyPlayed({ after } = {}) {
+  const q = new URLSearchParams({ limit: '50', ...(after ? { after: String(after) } : {}) });
+  const j = await api(`/me/player/recently-played?${q}`);
+  return (j?.items || []).filter((it) => it.track && it.played_at).map((it) => {
+    const ms = Date.parse(it.played_at);
+    return {
+      ts: new Date(Math.floor(ms / 1000) * 1000).toISOString().replace('.000Z', 'Z'),
+      ms_played: it.track.duration_ms || 0,
+      master_metadata_track_name: it.track.name,
+      master_metadata_album_artist_name: it.track.artists?.[0]?.name || null,
+      master_metadata_album_album_name: it.track.album?.name || null,
+      spotify_track_uri: it.track.uri,
+      source: 'spins-app',
+    };
+  });
+}
+
+export async function nowPlaying() {
+  if (!hasScope('user-read-currently-playing')) return null;
+  const j = await api('/me/player/currently-playing?additional_types=episode');
+  const it = j?.item;
+  if (!it || !j.is_playing) return null;
+  const isEp = it.type === 'episode';
+  const imgs = (isEp ? it.images : it.album?.images) || [];
+  return {
+    track: it.name,
+    artist: isEp ? it.show?.name || '' : (it.artists || []).map((a) => a.name).join(', '),
+    album: isEp ? '' : it.album?.name || '',
+    image: (imgs.find((i) => i.width && i.width <= 300) || imgs.at(-1) || {}).url || '',
+    progress: j.progress_ms, duration: it.duration_ms,
+  };
 }
