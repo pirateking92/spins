@@ -1,13 +1,18 @@
 import {
   kvGet, kvSet, kvDel, importFiles, aggregate, topN, monthSeries, discoveries, artistDetail, genreTotals, genreTrend,
-  yearsIn, bounds, rangeToSpan, fmtDuration, fmtInt, fmtDate, fmtMonth, MONTHS, HOUR, MIN_PLAY_MS,
+  yearsIn, bounds, rangeToSpan, fmtDuration, fmtInt, fmtDate, fmtMonth, MONTHS, HOUR, MIN_PLAY_MS, mergeLastfm, findGaps,
 } from './data.js';
 import { h, esc, card, barList, columnChart, divergingBars, heatmap, segmented, legend, tipHTML, SERIES } from './charts.js';
 import * as spotify from './spotify.js';
+import * as lastfm from './lastfm.js';
 
 /* ---------------- State ---------------- */
 const state = {
-  lib: null,
+  base: null,           // Spotify export (or sample data), as stored
+  lfm: null,            // Last.fm scrobble store
+  lib: null,            // what the views show: base merged with Last.fm
+  sync: null,           // running Last.fm sync { done, total, scrobbles, abort }
+  now: null,            // Last.fm "now playing" track
   genres: {},           // artist name -> { id, g: [], img }
   range: 'all',
   top: { type: 'artists', metric: 'ms', n: 25 },
@@ -35,7 +40,9 @@ const currentView = () => { const v = location.hash.slice(1); return VIEWS.inclu
 async function boot() {
   const redirect = await spotify.handleRedirect();
   try {
-    state.lib = (await kvGet('lib')) || null;
+    state.base = (await kvGet('lib')) || null;
+    state.lfm = (await kvGet('lastfm')) || null;
+    rebuild();
     state.genres = (await kvGet('genres')) || {};
     const prefs = (await kvGet('prefs')) || {};
     if (prefs.range) state.range = prefs.range;
@@ -43,11 +50,12 @@ async function boot() {
   } catch (e) { console.error(e); toast('Could not open local storage in this browser.'); }
   if (redirect) {
     toast(redirect.ok ? 'Connected to Spotify.' : redirect.error);
-    if (redirect.ok && currentView() === 'genres' && state.lib?.source === 'export') setTimeout(() => startGenreLookup(), 300);
+    if (redirect.ok && currentView() === 'genres' && state.lib && state.lib.source !== 'sample') setTimeout(() => startGenreLookup(), 300);
   }
   addEventListener('hashchange', render);
   $range.addEventListener('change', () => { state.range = $range.value; savePrefs(); render(); });
   render();
+  if (lastfm.isConfigured()) { syncLastfm({ quiet: true }); refreshNow(); }
   if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }
 const savePrefs = () => kvSet('prefs', { range: state.range, top: state.top }).catch(() => {});
@@ -73,16 +81,17 @@ function fillRange() {
   for (const [v, t] of opts) $range.append(h('option', { value: v, selected: v === state.range }, t));
   const [a, z] = rangeToSpan(state.lib, state.range);
   const [da, dz] = bounds(state.lib);
-  $rangeNote.textContent = `${fmtDate(Math.max(a, da))} – ${fmtDate(Math.min(z - 1, dz))}${state.lib.source === 'sample' ? ' · sample data' : ''}`;
+  const synced = lastfm.isConfigured() && lastfm.getConfig().syncedAt ? ` · Last.fm synced ${ago(lastfm.getConfig().syncedAt)}` : '';
+  $rangeNote.textContent = `${fmtDate(Math.max(a, da))} – ${fmtDate(Math.min(z - 1, dz))}${state.lib.source === 'sample' ? ' · sample data' : synced}`;
 }
 
 function welcome() {
   return h('div', { class: 'empty' },
     h('img', { src: 'icons/icon.svg', alt: '', width: 72, height: 72, style: { marginBottom: '12px' } }),
     h('h1', {}, 'Your listening, charted'),
-    h('p', {}, 'Spins reads the listening history you download from Spotify and turns it into charts: top artists and tracks, year-by-year comparisons, genre trends and when you listen. Everything stays on this device.'),
+    h('p', {}, 'Spins turns your Spotify export and your Last.fm scrobbles into charts: top artists and tracks, year-by-year comparisons, genre trends and when you listen. Everything stays on this device.'),
     h('div', { class: 'actions' },
-      h('a', { class: 'btn primary', href: '#data' }, 'Import my Spotify data'),
+      h('a', { class: 'btn primary', href: '#data' }, 'Import Spotify data or connect Last.fm'),
       h('button', { class: 'btn', type: 'button', onclick: loadSample }, 'Explore with sample data')));
 }
 
@@ -179,6 +188,8 @@ function viewOverview() {
   $view.append(
     h('div', { class: 'view-head' }, h('div', {}, h('h1', {}, 'Overview'), h('p', {}, rangeLabel === 'All time' ? 'Everything in your history.' : rangeLabel))),
     h('div', { class: 'stack' },
+      h('section', { class: 'card now-card', id: 'now-playing', hidden: !state.now, 'aria-live': 'polite' }, nowCardContent()),
+      gapNotice(lib, span),
       h('section', { class: 'card' },
         h('div', { class: 'hero' }, h('span', { class: 'value' }, fmtInt(agg.musicMs / HOUR)), h('span', { class: 'label' }, `hours of music · about ${fmtDuration(agg.musicMs / realDays)} a day`))),
       h('div', { class: 'tiles' },
@@ -199,6 +210,15 @@ function viewOverview() {
         table: () => ({ columns: [{ label: 'Day' }, ...Array.from({ length: 24 }, (_, i) => ({ label: String(i).padStart(2, '0'), num: true }))], rows: agg.heat.map((r, d) => [DAY_NAMES[d], ...[...r].map((v) => (v / HOUR).toFixed(1))]) }),
       })));
 }
+function gapNotice(lib, [from, to]) {
+  if (lib.source === 'sample') return null;
+  const gaps = findGaps(lib).filter(([g0, g1]) => g1 > from && g0 < to);
+  if (!gaps.length) return null;
+  const [g0, g1] = gaps.at(-1);
+  const fix = state.base?.source === 'export' ? '' : ' Importing your Spotify export will fill it in.';
+  return h('p', { class: 'notice' }, `No plays recorded from ${fmtDate(g0)} to ${fmtDate(g1)}${gaps.length > 1 ? ` (and ${gaps.length - 1} other gap${gaps.length > 2 ? 's' : ''})` : ''}.${fix}`);
+}
+
 function topCard(type, agg, title) {
   const items = itemsFor(type, agg, 'ms', 8);
   return card({
@@ -366,23 +386,26 @@ function genreTodo() {
 
 async function startGenreLookup() {
   if (state.genreJob) return;
+  const useLfm = lastfm.isConfigured();
   const todo = genreTodo().filter((x) => !state.genres[x.name] || state.genres[x.name].err);
   todo.forEach((x) => { if (state.genres[x.name]?.err) delete state.genres[x.name]; });
   if (!todo.length) { toast('Genres are already up to date.'); return; }
   const ctrl = new AbortController();
   state.genreJob = { done: 0, total: todo.length, abort: () => ctrl.abort() };
   render();
+  const opts = {
+    signal: ctrl.signal,
+    onProgress: (done, total) => {
+      state.genreJob.done = done;
+      const bar = document.getElementById('genre-progress'), txt = document.getElementById('genre-progress-text');
+      if (bar) bar.style.width = `${(done / total) * 100}%`;
+      if (txt) txt.textContent = `Looked up ${done} of ${total} artists…`;
+    },
+    onSave: () => kvSet('genres', state.genres).catch(() => {}),
+  };
   try {
-    await spotify.resolveGenres(todo, state.genres, {
-      signal: ctrl.signal,
-      onProgress: (done, total) => {
-        state.genreJob.done = done;
-        const bar = document.getElementById('genre-progress'), txt = document.getElementById('genre-progress-text');
-        if (bar) bar.style.width = `${(done / total) * 100}%`;
-        if (txt) txt.textContent = `Looked up ${done} of ${total} artists…`;
-      },
-      onSave: () => kvSet('genres', state.genres).catch(() => {}),
-    });
+    if (useLfm) await lastfm.resolveGenres(todo.map((x) => x.name), state.genres, opts);
+    else await spotify.resolveGenres(todo, state.genres, opts);
     toast(ctrl.signal.aborted ? 'Genre lookup paused.' : 'Genre lookup finished.');
   } catch (e) {
     if (e.status === 401) spotify.logout();
@@ -396,48 +419,51 @@ async function startGenreLookup() {
 function viewGenres() {
   const lib = state.lib;
   const isSample = lib.source === 'sample';
-  const head = h('div', { class: 'view-head' }, h('div', {}, h('h1', {}, 'Genres'), h('p', {}, 'Genres come from Spotify’s artist tags. Each artist’s time is split evenly across their genres.')));
-  $view.append(head);
+  const useLfm = lastfm.isConfigured();
+  const srcText = isSample ? 'Sample genres' : useLfm ? 'Genres come from Last.fm’s artist tags (the top few per artist).' : 'Genres come from Spotify’s artist genres.';
+  $view.append(h('div', { class: 'view-head' }, h('div', {}, h('h1', {}, 'Genres'), h('p', {}, `${srcText} Each artist’s time is split evenly across their genres.`))));
   const stack = h('div', { class: 'stack' });
   $view.append(stack);
 
-  // Connection / lookup panel (real data only)
   if (!isSample) {
+    const total = Math.min(GENRE_LOOKUP_LIMIT, lib.artists.length);
     const known = genreTodo().filter((x) => state.genres[x.name] && !state.genres[x.name].err).length;
     const panel = h('section', { class: 'card' });
-    if (!spotify.getClientId()) {
-      panel.append(h('h2', {}, 'Connect Spotify to see genres'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, 'Your export doesn’t include genres, so Spins looks them up from Spotify. That needs a free Spotify developer app (a one-off, 5-minute setup).'),
-        h('a', { class: 'btn primary', href: '#data' }, 'Set up Spotify connection'));
-    } else if (state.genreJob) {
+    const lookupBtn = known < total ? h('button', { class: 'btn primary', type: 'button', onclick: startGenreLookup }, known ? 'Continue lookup' : 'Look up genres') : null;
+    if (state.genreJob) {
       panel.append(h('h2', {}, 'Looking up genres'), h('div', { class: 'progress' }, h('div', { id: 'genre-progress', style: { width: `${(state.genreJob.done / state.genreJob.total) * 100}%` } })),
         h('p', { class: 'muted', id: 'genre-progress-text' }, `Looked up ${state.genreJob.done} of ${state.genreJob.total} artists…`),
         h('button', { class: 'btn', type: 'button', style: { marginTop: '10px' }, onclick: () => state.genreJob?.abort() }, 'Pause'));
+    } else if (useLfm) {
+      panel.append(h('h2', {}, known >= total ? 'Genres up to date' : 'Look up genres from Last.fm'),
+        h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, `Genres are known for ${known} of your top ${total} artists.${known < total ? ' The lookup takes a minute or two and can be paused.' : ''}`),
+        lookupBtn);
+    } else if (!spotify.getClientId()) {
+      panel.append(h('h2', {}, 'Connect a genre source'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, 'Your export doesn’t include genres. Connect Last.fm (easiest, no extra setup) or a Spotify developer app to look them up.'),
+        h('a', { class: 'btn primary', href: '#data' }, 'Set up a connection'));
     } else if (!spotify.isLoggedIn()) {
-      panel.append(h('h2', {}, 'Sign in to Spotify'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, `Genres are known for ${known} of your top ${Math.min(GENRE_LOOKUP_LIMIT, lib.artists.length)} artists. Sign in to look up the rest.`),
+      panel.append(h('h2', {}, 'Sign in to Spotify'), h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, `Genres are known for ${known} of your top ${total} artists. Sign in to look up the rest.`),
         h('button', { class: 'btn primary', type: 'button', onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in with Spotify'));
     } else {
-      const total = Math.min(GENRE_LOOKUP_LIMIT, lib.artists.length);
       panel.append(h('h2', {}, known >= total ? 'Genres up to date' : 'Look up genres'),
         h('p', { class: 'muted', style: { margin: '6px 0 12px' } }, `Genres are known for ${known} of your top ${total} artists.${known < total ? ' A lookup takes a few minutes and can be paused.' : ''}`),
-        h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-          known < total ? h('button', { class: 'btn primary', type: 'button', onclick: startGenreLookup }, known ? 'Continue lookup' : 'Look up genres') : null,
+        h('div', { style: { display: 'flex', gap: '8px', flexWrap: 'wrap' } }, lookupBtn,
           h('button', { class: 'btn', type: 'button', onclick: () => { spotify.logout(); render(); } }, 'Sign out')));
     }
     stack.append(panel);
   }
-
   const span = rangeToSpan(lib, state.range);
   const agg = aggregate(lib, span);
   const { totals, covered } = genreTotals(lib, agg, state.genres);
   if (!totals.size) {
-    if (!isSample && Object.keys(state.genres).length) stack.append(h('p', { class: 'notice' }, 'Spotify returned no genre tags for the artists looked up so far. Spotify has been phasing out genre data for some apps, so it may not be available for yours.'));
+    if (!isSample && Object.keys(state.genres).length) stack.append(h('p', { class: 'notice' }, lastfm.isConfigured() ? 'No genre tags found for the artists looked up so far.' : 'Spotify returned no genre tags for the artists looked up so far. Spotify has been phasing out genre data for some apps, so it may not be available for yours. Connecting Last.fm gives you genres from its artist tags instead.'));
     return;
   }
   const sorted = [...totals.entries()].sort((a, b) => b[1] - a[1]);
   const top = sorted.slice(0, 20);
   const coverage = agg.musicMs ? covered / agg.musicMs : 0;
 
-  if (coverage < 0.97) stack.append(h('p', { class: 'notice' }, `Genre data covers ${pct(coverage)} of your music time in this range. Artists without Spotify genre tags are left out.`));
+  if (coverage < 0.97) stack.append(h('p', { class: 'notice' }, `Genre data covers ${pct(coverage)} of your music time in this range. Artists without genre tags are left out.`));
   stack.append(
     card({
       title: 'Top genres', sub: 'Listening time',
@@ -473,9 +499,120 @@ function viewGenres() {
   }
 }
 
+/* ---------------- Last.fm sync & now playing ---------------- */
+function rebuild() {
+  const useLfm = lastfm.isConfigured() && state.lfm?.t.length;
+  state.lib = useLfm ? mergeLastfm(state.base?.source === 'export' ? state.base : null, state.lfm) : state.base;
+}
+function ago(t) {
+  const s = (Date.now() - t) / 1000;
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.round(s / 60)} min ago`;
+  if (s < 86400) return `${Math.round(s / 3600)} h ago`;
+  return fmtDate(t);
+}
+function updateSyncUI() {
+  const s = state.sync;
+  const bar = document.getElementById('lfm-progress'), txt = document.getElementById('lfm-progress-text');
+  if (!s) return;
+  if (bar) bar.style.width = s.total ? `${(s.done / s.total) * 100}%` : '2%';
+  if (txt) txt.textContent = s.total > 1 ? `Fetched ${fmtInt(s.done)} of ${fmtInt(s.total)} pages (${fmtInt(s.scrobbles)} scrobbles)…` : 'Checking for new scrobbles…';
+}
+
+async function syncLastfm({ quiet = false } = {}) {
+  if (state.sync || !lastfm.isConfigured()) return;
+  const cfg = lastfm.getConfig();
+  if (!state.lfm || state.lfm.user.toLowerCase() !== cfg.user.toLowerCase()) state.lfm = lastfm.emptyStore(cfg.user);
+  const firstRun = !state.lfm.until;
+  const ctrl = new AbortController();
+  state.sync = { done: 0, total: 0, scrobbles: 0, abort: () => ctrl.abort() };
+  if (currentView() === 'data') render();
+  let added = 0, failed = false;
+  try {
+    added = await lastfm.sync(state.lfm, {
+      signal: ctrl.signal,
+      onProgress: (done, total, scrobbles) => { Object.assign(state.sync, { done, total, scrobbles }); updateSyncUI(); },
+      onSave: () => kvSet('lastfm', state.lfm).catch(() => {}),
+    });
+    if (!ctrl.signal.aborted) lastfm.setConfig({ syncedAt: Date.now() });
+    if (added) rebuild();
+    if (ctrl.signal.aborted) toast('Last.fm sync paused. It picks up where it left off next time.');
+    else if (firstRun) toast(`Imported ${fmtInt(added)} scrobbles from Last.fm.`, 5000);
+    else if (added || !quiet) toast(added ? `Synced ${fmtInt(added)} new scrobble${added === 1 ? '' : 's'}.` : 'Already up to date.');
+  } catch (e) {
+    failed = true;
+    if (!quiet || firstRun) toast(e.message, 8000); else console.warn('Last.fm sync failed', e);
+    if (state.lfm.t.length) rebuild();
+  } finally {
+    state.sync = null;
+    if (added || failed || !quiet || currentView() === 'data') render();
+  }
+}
+
+function nowCardContent() {
+  const n = state.now;
+  if (!n) return [];
+  return [h('div', { class: 'now' },
+    n.image ? h('img', { src: n.image, alt: '', width: 56, height: 56 }) : h('div', { class: 'now-art' }),
+    h('div', { class: 'now-text' },
+      h('div', { class: 'now-label' }, h('span', { class: 'eq', 'aria-hidden': 'true' }, h('i'), h('i'), h('i')), 'Now playing'),
+      h('div', { class: 'now-track' }, n.track),
+      h('div', { class: 'muted now-artist' }, [n.artist, n.album].filter(Boolean).join(' · '))))];
+}
+function updateNowCard() {
+  const slot = document.getElementById('now-playing');
+  if (!slot) return;
+  slot.replaceChildren(...nowCardContent());
+  slot.hidden = !state.now;
+}
+async function refreshNow() {
+  if (!lastfm.isConfigured() || document.hidden) return;
+  try {
+    const n = await lastfm.nowPlaying();
+    if (JSON.stringify(n) !== JSON.stringify(state.now)) { state.now = n; updateNowCard(); }
+  } catch { /* offline or rate-limited: ignore */ }
+}
+setInterval(refreshNow, 45_000);
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden || !lastfm.isConfigured()) return;
+  refreshNow();
+  if (Date.now() - (lastfm.getConfig().syncedAt || 0) > 3 * 60_000) syncLastfm({ quiet: true });
+});
+
+async function connectLastfm(user, key) {
+  user = user.trim(); key = key.trim();
+  if (!user || !key) { toast('Enter your Last.fm username and API key.'); return; }
+  const prev = lastfm.getConfig();
+  lastfm.setConfig({ user, key, syncedAt: 0 });
+  if (state.base?.source === 'sample') { state.base = null; state.genres = {}; await Promise.all([kvDel('lib'), kvDel('genres')]).catch(() => {}); }
+  if (prev.user && prev.user.toLowerCase() !== user.toLowerCase()) { state.lfm = null; await kvDel('lastfm').catch(() => {}); }
+  await syncLastfm();
+  refreshNow();
+}
+
+async function disconnectLastfm(btn) {
+  if (!armed(btn)) return;
+  lastfm.clearConfig();
+  state.lfm = null; state.now = null;
+  await kvDel('lastfm').catch(() => {});
+  rebuild();
+  render();
+  toast('Disconnected Last.fm and removed its scrobbles from this device.');
+}
+
+// Two-tap confirmation (native confirm() dialogs are blocked in some embedded viewers).
+function armed(btn) {
+  if (btn.dataset.armed) return true;
+  btn.dataset.armed = '1';
+  const label = btn.textContent;
+  btn.textContent = 'Tap again to confirm';
+  setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = label; } }, 4000);
+  return false;
+}
+
 /* ---------------- Data / settings ---------------- */
 function viewData() {
-  const lib = state.lib;
+  const lib = state.lib, base = state.base;
   const input = h('input', { type: 'file', accept: '.zip,.json,application/zip,application/json', multiple: true, hidden: true });
   const drop = h('div', { class: 'drop', role: 'button', tabindex: '0' },
     h('strong', {}, 'Drop your Spotify export here'),
@@ -488,29 +625,79 @@ function viewData() {
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); handleFiles(e.dataTransfer.files); });
   input.addEventListener('change', () => handleFiles(input.files));
 
-  const [a, z] = lib ? bounds(lib) : [0, 0];
-  const status = lib ? h('section', { class: 'card' },
-    h('div', { class: 'card-head' }, h('div', {}, h('h2', {}, lib.source === 'sample' ? 'Sample data loaded' : 'Your data'), h('div', { class: 'sub' }, lib.source === 'sample' ? 'Fictional listening history for trying the app out.' : `Imported ${fmtDate(lib.importedAt)}`))),
-    h('dl', { class: 'kv' },
-      h('dt', {}, 'Covers'), h('dd', {}, `${fmtDate(a)} – ${fmtDate(z)}`),
-      h('dt', {}, 'Plays'), h('dd', {}, fmtInt(lib.plays.t.length)),
-      h('dt', {}, 'Artists'), h('dd', {}, fmtInt(lib.artists.length)),
-      lib.files?.length ? [h('dt', {}, 'Files'), h('dd', {}, `${lib.files.length} (${lib.files.slice(0, 3).join(', ')}${lib.files.length > 3 ? '…' : ''})`)] : null),
-    h('div', { style: { marginTop: '14px', display: 'flex', gap: '8px', flexWrap: 'wrap' } },
-      h('button', { class: 'btn danger', type: 'button', onclick: (e) => clearData(e.currentTarget) }, lib.source === 'sample' ? 'Remove sample data' : 'Delete imported data'))) : null;
+  // --- Overall status
+  let status = null;
+  if (lib) {
+    const [a, z] = bounds(lib);
+    const gaps = lib.source === 'sample' ? [] : findGaps(lib);
+    const hasExport = base?.source === 'export';
+    status = h('section', { class: 'card' },
+      h('div', { class: 'card-head' }, h('div', {},
+        h('h2', {}, lib.source === 'sample' ? 'Sample data loaded' : 'Your listening history'),
+        h('div', { class: 'sub' }, lib.source === 'sample' ? 'Fictional listening history for trying the app out.'
+          : hasExport && lib.lastfm?.added ? 'Your Spotify export, with Last.fm filling in before and after it.'
+          : hasExport ? 'From your Spotify export.' : 'From Last.fm. Import your Spotify export to add exact play lengths and skips.'))),
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Covers'), h('dd', {}, `${fmtDate(a)} – ${fmtDate(z)}`),
+        h('dt', {}, 'Plays'), h('dd', {}, fmtInt(lib.plays.t.length)),
+        h('dt', {}, 'Artists'), h('dd', {}, fmtInt(lib.artists.length)),
+        hasExport ? [h('dt', {}, 'Spotify export'), h('dd', {}, `${fmtDate(bounds(base)[0])} – ${fmtDate(bounds(base)[1])} · ${fmtInt(base.plays.t.length)} plays`)] : null,
+        state.lfm?.t.length && lastfm.isConfigured() ? [h('dt', {}, 'Last.fm'), h('dd', {}, `${fmtInt(state.lfm.t.length)} scrobbles${lib.lastfm?.inSpan ? ` (${fmtInt(lib.lastfm.inSpan)} overlap the export, which is used for those dates)` : ''}`)] : null),
+      gaps.length ? h('div', { class: 'notice', style: { marginTop: '12px' } },
+        h('b', {}, `${gaps.length === 1 ? 'A gap' : 'Gaps'} in your history: `),
+        gaps.slice(-3).map(([g0, g1]) => `${fmtDate(g0)} – ${fmtDate(g1)} (${Math.round((g1 - g0) / 86_400_000)} days)`).join('; '),
+        hasExport ? '. Nothing was recorded in this period.' : '. Your Spotify export will fill this in once you import it.') : null,
+      base ? h('div', { style: { marginTop: '14px', display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+        h('button', { class: 'btn danger', type: 'button', onclick: (e) => clearData(e.currentTarget) }, base.source === 'sample' ? 'Remove sample data' : 'Delete imported Spotify data')) : null);
+  }
+
+  // --- Last.fm
+  const cfg = lastfm.getConfig();
+  const userIn = h('input', { type: 'text', value: cfg.user || '', placeholder: 'Last.fm username', autocomplete: 'username', spellcheck: 'false', 'aria-label': 'Last.fm username' });
+  const keyIn = h('input', { type: 'text', value: cfg.key || '', placeholder: 'API key (32 characters)', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Last.fm API key' });
+  let lfmBody;
+  if (state.sync) {
+    lfmBody = [h('div', { class: 'progress' }, h('div', { id: 'lfm-progress' })), h('p', { class: 'muted', id: 'lfm-progress-text' }, 'Connecting to Last.fm…'),
+      h('p', { class: 'muted', style: { fontSize: '13px', marginTop: '6px' } }, 'The first sync downloads your whole scrobble history (about 200 per page) and can take a few minutes. You can keep using the app.'),
+      h('button', { class: 'btn', type: 'button', style: { marginTop: '10px' }, onclick: () => state.sync?.abort() }, 'Pause')];
+    queueMicrotask(updateSyncUI);
+  } else if (lastfm.isConfigured()) {
+    const n = state.lfm?.t.length || 0;
+    lfmBody = [
+      h('dl', { class: 'kv' },
+        h('dt', {}, 'Account'), h('dd', {}, h('a', { href: `https://www.last.fm/user/${encodeURIComponent(cfg.user)}`, target: '_blank', rel: 'noopener' }, cfg.user)),
+        h('dt', {}, 'Scrobbles'), h('dd', {}, n ? `${fmtInt(n)} · ${fmtDate(state.lfm.t[0] * 1000)} – ${fmtDate(state.lfm.until * 1000)}` : 'None yet'),
+        h('dt', {}, 'Last synced'), h('dd', {}, cfg.syncedAt ? ago(cfg.syncedAt) : 'Not finished yet')),
+      h('p', { class: 'muted', style: { fontSize: '13px', marginTop: '10px' } }, 'New scrobbles are pulled in automatically whenever you open Spins.'),
+      h('div', { style: { marginTop: '12px', display: 'flex', gap: '8px', flexWrap: 'wrap' } },
+        h('button', { class: 'btn primary', type: 'button', onclick: () => syncLastfm() }, cfg.syncedAt ? 'Sync now' : 'Resume sync'),
+        h('button', { class: 'btn danger', type: 'button', onclick: (e) => disconnectLastfm(e.currentTarget) }, 'Disconnect'))];
+  } else {
+    lfmBody = [
+      h('p', { class: 'muted', style: { marginBottom: '10px' } }, 'Keeps your stats live: Spins imports your full scrobble history once, then pulls in new plays each time you open it, and shows what you’re playing right now.'),
+      h('ol', { class: 'steps' },
+        h('li', {}, 'In Spotify, make sure Last.fm scrobbling is on (Settings → Apps → Last.fm).'),
+        h('li', {}, 'Create a free API account at ', h('a', { href: 'https://www.last.fm/api/account/create', target: '_blank', rel: 'noopener' }, 'last.fm/api/account/create'), '. Any application name works; leave the callback URL blank.'),
+        h('li', {}, 'Paste your username and the API key below (not the shared secret).')),
+      h('div', { class: 'stack', style: { gap: '8px', marginTop: '12px' } }, userIn, keyIn,
+        h('div', {}, h('button', { class: 'btn primary', type: 'button', onclick: () => connectLastfm(userIn.value, keyIn.value) }, 'Connect & import scrobbles')))];
+  }
+  const lfmCard = h('section', { class: 'card' }, h('h2', { style: { marginBottom: '10px' } }, 'Last.fm (live updates)'), ...lfmBody);
 
   const clientInput = h('input', { type: 'text', value: spotify.getClientId(), placeholder: 'Client ID (32 characters)', autocomplete: 'off', spellcheck: 'false', 'aria-label': 'Spotify Client ID' });
   const redirect = spotify.redirectUri();
   const insecure = location.protocol !== 'https:' && !/^(127\.0\.0\.1|\[::1\])$/.test(location.hostname);
+  const hasExport = base?.source === 'export';
 
   $view.append(
     h('div', { class: 'view-head' }, h('div', {}, h('h1', {}, 'Data & settings'), h('p', {}, 'Your listening history is stored only in this browser.'))),
     h('div', { class: 'stack' },
       status,
+      lfmCard,
       h('section', { class: 'card' },
-        h('h2', { style: { marginBottom: '12px' } }, lib?.source === 'export' ? 'Add more files' : 'Import your history'),
+        h('h2', { style: { marginBottom: '12px' } }, hasExport ? 'Add more Spotify files' : 'Import your Spotify export'),
         drop, input,
-        h('p', { class: 'muted', style: { fontSize: '13px', marginTop: '10px' } }, 'Importing again adds to what’s here and skips duplicates, so you can add files from a newer export later.')),
+        h('p', { class: 'muted', style: { fontSize: '13px', marginTop: '10px' } }, 'The export has exact play lengths and skips back to the day you joined Spotify. Importing again adds to what’s here and skips duplicates.')),
       h('section', { class: 'card' },
         h('h2', { style: { marginBottom: '10px' } }, 'How to get your Spotify data'),
         h('ol', { class: 'steps' },
@@ -520,7 +707,8 @@ function viewData() {
           h('li', {}, 'Download the .zip and drop it above. On iPhone, tap the box and pick the file from the Files app.')),
         !lib ? h('div', { style: { marginTop: '14px' } }, h('button', { class: 'btn', type: 'button', onclick: loadSample }, 'Explore with sample data meanwhile')) : null),
       h('section', { class: 'card' },
-        h('h2', { style: { marginBottom: '10px' } }, 'Spotify connection (for genres and artist photos)'),
+        h('h2', { style: { marginBottom: '10px' } }, 'Spotify connection (optional: genres and artist photos)'),
+        h('p', { class: 'muted', style: { marginBottom: '10px', fontSize: '14px' } }, lastfm.isConfigured() ? 'Not needed while Last.fm is connected; genres come from Last.fm tags.' : 'Only needed for genres if you don’t use Last.fm.'),
         insecure ? h('p', { class: 'notice', style: { marginBottom: '10px' } }, 'Spotify sign-in needs this app to be served over https (or from 127.0.0.1). It will work once the app is hosted, for example on GitHub Pages.') : null,
         h('ol', { class: 'steps' },
           h('li', {}, 'Go to ', h('a', { href: 'https://developer.spotify.com/dashboard', target: '_blank', rel: 'noopener' }, 'developer.spotify.com/dashboard'), ' and create an app (any name). Spotify requires the app owner to have Premium.'),
@@ -532,23 +720,24 @@ function viewData() {
         spotify.getClientId() ? h('div', { style: { marginTop: '12px', display: 'flex', gap: '8px', alignItems: 'center', flexWrap: 'wrap' } },
           spotify.isLoggedIn()
             ? [h('span', { class: 'muted' }, 'Signed in to Spotify.'), h('button', { class: 'btn', type: 'button', onclick: () => { spotify.logout(); render(); } }, 'Sign out')]
-            : h('button', { class: 'btn', type: 'button', onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in with Spotify')) : null,
-        Object.keys(state.genres).length && lib?.source === 'export' ? h('div', { style: { marginTop: '12px' } },
-          h('button', { class: 'link-btn', type: 'button', onclick: async () => { state.genres = {}; await kvDel('genres'); toast('Genre cache cleared.'); render(); } }, `Clear cached genres (${Object.keys(state.genres).length} artists)`)) : null),
-      h('p', { class: 'muted', style: { fontSize: '13px', textAlign: 'center' } }, 'Spins is not affiliated with Spotify. Your files are read in this browser and never uploaded.')));
+            : h('button', { class: 'btn', type: 'button', onclick: () => spotify.login().catch((e) => toast(e.message)) }, 'Sign in with Spotify')) : null),
+      Object.keys(state.genres).length && lib && lib.source !== 'sample' ? h('div', { style: { textAlign: 'center' } },
+        h('button', { class: 'link-btn', type: 'button', onclick: async () => { state.genres = {}; await kvDel('genres'); toast('Genre cache cleared.'); render(); } }, `Clear cached genres (${Object.keys(state.genres).length} artists)`)) : null,
+      h('p', { class: 'muted', style: { fontSize: '13px', textAlign: 'center' } }, 'Spins is not affiliated with Spotify or Last.fm. Your data is read in this browser and never uploaded.')));
 }
 
 async function handleFiles(files) {
   if (!files?.length) return;
   toast('Reading files…', 60_000);
   try {
-    const existing = state.lib?.source === 'export' ? state.lib : null;
+    const existing = state.base?.source === 'export' ? state.base : null;
     const { lib, added, used, errors } = await importFiles([...files], existing);
     if (!used) { toast(errors[0] || 'No Spotify streaming history found in those files. Look for files named Streaming_History… or StreamingHistory….', 8000); return; }
-    if (state.lib?.source === 'sample') { state.genres = {}; await kvDel('genres'); }
-    state.lib = lib;
+    if (state.base?.source === 'sample') { state.genres = {}; await kvDel('genres'); }
+    state.base = lib;
     await kvSet('lib', lib);
-    toast(`Imported ${fmtInt(added)} new play${added === 1 ? "" : "s"}${errors.length ? ` (${errors.length} file${errors.length > 1 ? 's' : ''} skipped)` : ''}.`, 5000);
+    rebuild();
+    toast(`Imported ${fmtInt(added)} new play${added === 1 ? '' : 's'}${errors.length ? ` (${errors.length} file${errors.length > 1 ? 's' : ''} skipped)` : ''}.`, 5000);
     location.hash = '#overview';
     render();
   } catch (e) { console.error(e); toast(`Import failed: ${e.message}`, 8000); }
@@ -557,7 +746,8 @@ async function handleFiles(files) {
 async function loadSample() {
   const { generateSample } = await import('./sample.js');
   const { lib, genreMap } = generateSample();
-  state.lib = lib; state.genres = genreMap;
+  state.base = lib; state.genres = genreMap;
+  rebuild();
   await Promise.all([kvSet('lib', lib), kvSet('genres', genreMap)]).catch(() => {});
   location.hash = '#overview';
   render();
@@ -565,18 +755,12 @@ async function loadSample() {
 }
 
 async function clearData(btn) {
-  // Two-tap confirmation (native confirm() dialogs are blocked in some embedded viewers).
-  if (!btn.dataset.armed) {
-    btn.dataset.armed = '1';
-    const label = btn.textContent;
-    btn.textContent = 'Tap again to confirm';
-    setTimeout(() => { if (btn.isConnected) { delete btn.dataset.armed; btn.textContent = label; } }, 4000);
-    return;
-  }
-  const wasSample = state.lib?.source === 'sample';
-  state.lib = null;
+  if (!armed(btn)) return;
+  const wasSample = state.base?.source === 'sample';
+  state.base = null;
   await kvDel('lib');
   if (wasSample) { state.genres = {}; await kvDel('genres'); }
+  rebuild();
   render();
 }
 

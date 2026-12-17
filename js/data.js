@@ -36,7 +36,7 @@ export const kvDel = (k) => tx('readwrite', (s) => s.delete(k));
     shows: [name],
     plays: { t: Float64Array (epoch ms, end of play), ms: Uint32Array,
              tr: Int32Array (track idx or -1), sh: Int32Array (show idx or -1),
-             f: Uint8Array (bit0 skipped, bit1 shuffle) }
+             f: Uint8Array (bit0 skipped, bit1 shuffle, bit2 from Last.fm) }
   }
 */
 
@@ -244,7 +244,7 @@ export function aggregate(lib, [from, to]) {
       if (full) { T.plays[tr]++; A.plays[track.a]++; Al.plays[track.al]++; plays++; }
       if (sk) { T.skips[tr]++; A.skips[track.a]++; skips++; }
       if (p.f[i] & 2) shuffles++;
-      counted++;
+      if (!(p.f[i] & 4)) counted++; // Last.fm scrobbles carry no skip info
       if (t < A.first[track.a]) A.first[track.a] = t;
       if (t < T.first[tr]) T.first[tr] = t;
       heat[(d.getDay() + 6) % 7][d.getHours()] += ms;
@@ -370,3 +370,72 @@ export const fmtCompact = (n) => new Intl.NumberFormat(undefined, { notation: 'c
 export const fmtDate = (t) => new Date(t).toLocaleDateString(undefined, { year: 'numeric', month: 'short', day: 'numeric' });
 export const MONTHS = Array.from({ length: 12 }, (_, i) => new Date(2000, i, 1).toLocaleDateString(undefined, { month: 'short' }));
 export const fmtMonth = (mk) => `${MONTHS[mk % 12]} ${Math.floor(mk / 12)}`;
+
+/* ---------------- Merging Last.fm scrobbles ----------------
+   The Spotify export is authoritative for the span it covers (it has exact play lengths and skips).
+   Scrobbles before and after that span are added on top. Last.fm has no play length, so each
+   scrobble gets the typical length of that track from the export, or of that artist, or 3.5 min. */
+export const FLAG_LASTFM = 4;
+const DEFAULT_TRACK_MS = 210_000;
+const normKey = (s) => s.toLowerCase().normalize('NFKD').replace(/[\u0300-\u036f]/g, '')
+  .replace(/\s*[([].*?(remaster|feat|ft\.|with |version|edit|mix|live|mono|stereo).*?[)\]]/g, '')
+  .replace(/\s+-\s+.*(remaster|version|edit|mix|live|mono).*$/, '')
+  .replace(/[^a-z0-9]+/g, ' ').trim();
+
+export function mergeLastfm(base, store) {
+  const hasBase = base && base.source === 'export';
+  const b = Builder.from(hasBase ? base : null);
+  const [spanA, spanZ] = hasBase && base.plays.t.length ? [base.plays.t[0] - base.plays.ms[0], base.plays.t[base.plays.t.length - 1]] : [Infinity, -Infinity];
+
+  // Lookups from the export: normalized artist / track -> index, typical durations.
+  const artistByKey = new Map(), trackByKey = new Map();
+  const trackMs = new Map(), artistMs = new Map();
+  if (hasBase) {
+    base.artists.forEach((n, i) => artistByKey.set(normKey(n), i));
+    base.tracks.forEach((t, i) => { const k = `${t.a}|${normKey(t.n)}`; if (!trackByKey.has(k)) trackByKey.set(k, i); });
+    const p = base.plays, perTrack = new Map();
+    for (let i = 0; i < p.t.length; i++) {
+      const tr = p.tr[i];
+      if (tr < 0 || p.ms[i] < 60_000 || (p.f[i] & 1)) continue; // full, unskipped plays only
+      (perTrack.get(tr) || perTrack.set(tr, []).get(tr)).push(p.ms[i]);
+    }
+    const perArtist = new Map();
+    for (const [tr, arr] of perTrack) {
+      arr.sort((x, y) => x - y);
+      const med = arr[arr.length >> 1];
+      trackMs.set(tr, med);
+      const a = base.tracks[tr].a;
+      (perArtist.get(a) || perArtist.set(a, []).get(a)).push(med);
+    }
+    for (const [a, arr] of perArtist) artistMs.set(a, arr.reduce((x, y) => x + y, 0) / arr.length);
+  }
+
+  let added = 0, inSpan = 0;
+  const s = store;
+  for (let i = 0; i < s.t.length; i++) {
+    const start = s.t[i] * 1000;
+    if (start >= spanA && start <= spanZ) { inSpan++; continue; }
+    const artistName = s.pool[s.a[i]], trackName = s.pool[s.tr[i]], albumName = s.pool[s.al[i]];
+    const ak = normKey(artistName);
+    let a = artistByKey.get(ak);
+    if (a === undefined) { a = b.artist(artistName); artistByKey.set(ak, a); }
+    const tk = `${a}|${normKey(trackName)}`;
+    let tr = trackByKey.get(tk);
+    if (tr === undefined) { tr = b.track(trackName, a, b.album(albumName, a), ''); trackByKey.set(tk, tr); }
+    const ms = trackMs.get(tr) || artistMs.get(a) || DEFAULT_TRACK_MS;
+    if (b.push(start + ms, Math.round(ms), tr, -1, FLAG_LASTFM)) added++;
+  }
+  const lib = b.build({
+    source: hasBase ? (added ? 'export+lastfm' : 'export') : 'lastfm',
+    importedAt: base?.importedAt || Date.now(), files: hasBase ? base.files : [],
+  });
+  lib.lastfm = { added, inSpan, exportSpan: hasBase ? [spanA, spanZ] : null };
+  return lib;
+}
+
+// Stretches of at least `minDays` with no plays at all (e.g. a scrobbler that stopped).
+export function findGaps(lib, minDays = 14) {
+  const t = lib.plays.t, out = [];
+  for (let i = 1; i < t.length; i++) if (t[i] - t[i - 1] >= minDays * 86_400_000) out.push([t[i - 1], t[i]]);
+  return out;
+}
